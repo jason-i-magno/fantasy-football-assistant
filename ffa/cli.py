@@ -199,7 +199,7 @@ def cmd_watch(args, console: Console) -> int:
         recorder = Recorder(Path(args.record), recording_header(session, client))
         console.print(f"[dim]Recording raw snapshots to {args.record}")
 
-    worker = _research_worker(config, console)
+    worker, research_off = _research_worker(config, console)
     try:
         return _run_loop(
             console,
@@ -209,6 +209,7 @@ def cmd_watch(args, console: Console) -> int:
             my_slot=args.slot,
             recorder=recorder,
             worker=worker,
+            research_off=research_off,
             excluded=lambda: _exclusions(args, config),
         )
     finally:
@@ -234,7 +235,8 @@ def cmd_recommend(args, console: Console) -> int:
     view = compute_view(session, LiveSource(client, session.draft_id).poll(),
                         my_slot=args.slot, excluded=_exclusions(args, config))
 
-    worker = _research_worker(config, console)
+    worker, research_off = _research_worker(config, console)
+    view = replace(view, research_note=research_off)
     research, status = None, "off"
     if worker is not None:
         try:
@@ -257,7 +259,7 @@ def cmd_recommend(args, console: Console) -> int:
 
 
 def _research_worker(config: Config, console: Console):
-    """Build the prefetch worker, or explain why research is off. Never fatal."""
+    """The prefetch worker and None, or None and why research is off. Never fatal."""
     from .draft.research import build_worker  # imported late: an enhancement, not a dependency
 
     worker, note = build_worker(config)
@@ -265,7 +267,7 @@ def _research_worker(config: Config, console: Console):
         console.print(
             f"[dim]Research off: {note}. `shortlist` still prints a block to paste into Claude."
         )
-    return worker
+    return worker, note
 
 
 def cmd_replay(args, console: Console) -> int:
@@ -476,6 +478,7 @@ def _run_loop(
     my_slot: int | None = None,
     recorder: Recorder | None = None,
     worker=None,
+    research_off: str | None = None,
     excluded=None,
     use_snapshot_clock: bool = False,
     sleep=time.sleep,
@@ -525,7 +528,9 @@ def _run_loop(
             frames += 1
             if view is not None:
                 research, status = None, "off"
-                if worker is not None:
+                if worker is None:
+                    view = replace(view, research_note=research_off)
+                else:
                     # Start research for the current shortlist now, during someone else's
                     # pick, so it is already warm when the clock comes round.
                     worker.ensure(view)

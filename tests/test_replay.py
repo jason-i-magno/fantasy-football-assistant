@@ -322,3 +322,11 @@ def test_doctor_accepts_credentials_other_than_an_api_key(monkeypatch):
     assert cli._check_anthropic(config) is None and built == [{}]
     monkeypatch.setattr(cli, "anthropic_credentials_available", lambda: False)
     assert "no Anthropic credentials" in cli._check_anthropic(config)
+
+
+def test_the_draft_screen_gives_the_real_reason_research_is_off(mock_session, recording, capsys):
+    console = Console(width=200, height=60)
+    cli._run_loop(console, mock_session, ReplaySource(recording.snapshots[5:6]), interval=0,
+                  sleep=lambda _: None, max_frames=1, research_off="RESEARCH_BUDGET is 0")
+    out = capsys.readouterr().out
+    assert "RESEARCH_BUDGET is 0" in out and "ANTHROPIC_API_KEY" not in out
