@@ -499,6 +499,15 @@ total still open to it -- then a picker for one team's lineup.
   weeks already played, for the scoring model, are eight more cached requests and 0.17s of
   that -- measure this sort of thing rather than diffing two timed builds, because the run
   to run spread on a cold build is five times the number being looked for.
+- **The browser asks for `/app.js` itself, with no header and no query string.** So the token
+  has a third way in: a page opened with `?token=` sets an `HttpOnly` cookie, and that is
+  what lets the script and stylesheet through. Request lines are logged with it blanked.
+- `DraftFeed` resolves its session again every `SESSION_TTL_SECONDS`, because the service
+  outlives a season and the draft id and player map would otherwise date from its start. It
+  never does so while a draft is running, and a failed attempt keeps the session it has.
+- Every load in `app.js` carries a sequence number and drops an answer that is no longer the
+  newest: a build takes over a second, which is long enough to switch league under it. Lineup
+  advice is fetched again after ten minutes on screen, matching the server's own TTL.
 - The league picker is one control in the header, shared by the lineup and waivers tabs,
   because two controls for one choice is one of them being wrong. It is hidden on the draft
   tab, which follows `DRAFT_ID` instead.

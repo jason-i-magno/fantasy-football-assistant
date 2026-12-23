@@ -42,6 +42,9 @@ from ..waivers.status import UnsupportedWaivers, WaiverReport, build_report
 log = logging.getLogger(__name__)
 
 RATE_LIMIT_BACKOFF_SECONDS = 30.0
+# The session carries the draft id and the player map. Resolved once per process, a server
+# that stays up for months never saw next season's draft, or an injury since it started.
+SESSION_TTL_SECONDS = 6 * 3600.0
 OPEN_RETRY_SECONDS = 15.0  # a league with no draft shouldn't be re-resolved on every request
 WAIVERS_TTL_SECONDS = 60.0  # waiver windows move in hours; a minute-old report is current
 WAIVERS_ERROR_TTL_SECONDS = 15.0  # don't retry a broken ESPN or Sleeper on every poll
@@ -116,6 +119,7 @@ class DraftFeed:
         self._errors = 0
         self._next_poll = 0.0
         self._next_open = 0.0
+        self._session_expires = 0.0
         self._worker: Any = None
         self._worker_note: str | None = None
         self._worker_built = False
@@ -155,10 +159,12 @@ class DraftFeed:
 
     def _refresh(self, now: float) -> None:
         """Poll once. Called with the lock held; never raises except FeedUnavailable."""
-        if self._fatal is not None:
-            raise FeedUnavailable(self._fatal)
         if self._source is None:
             self._open(now)
+        elif now >= self._session_expires:
+            self._reopen(now)
+        if self._fatal is not None:
+            raise FeedUnavailable(self._fatal)
         try:
             snapshot = self._source.poll()
             self._view = compute_view(
@@ -193,11 +199,28 @@ class DraftFeed:
             raise FeedUnavailable(self._note or "draft session unavailable")
         try:
             self._session, self._source = self._opener()
+            self._session_expires = now + SESSION_TTL_SECONDS
         except (ConfigError, SessionError, SleeperError, espn.ESPNError) as exc:
             self._open_failed(str(exc), now)
         except Exception as exc:  # noqa: BLE001 - report it rather than 500 the request
             log.exception("Could not open the draft session")
             self._open_failed(f"could not open the draft session: {exc}", now)
+
+    def _reopen(self, now: float) -> None:
+        """Resolve the draft and the player map afresh, keeping the old ones if that fails."""
+        if self._view is not None and self._view.state.status == "drafting":
+            return  # never mid-draft: the board matters more than a newer player map
+        old = self._session.draft_id
+        try:
+            session, source = self._opener()
+        except Exception as exc:  # noqa: BLE001 - what is already open still works
+            log.warning("Could not reopen the draft session: %s", exc)
+            self._session_expires = now + OPEN_RETRY_SECONDS
+            return
+        self._session, self._source = session, source
+        self._session_expires = now + SESSION_TTL_SECONDS
+        if session.draft_id != old:
+            self._fatal = None  # whatever was wrong was wrong with the other draft
 
     def _open_failed(self, message: str, now: float) -> None:
         self._note = message
