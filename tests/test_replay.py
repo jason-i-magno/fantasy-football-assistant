@@ -7,8 +7,10 @@ from conftest import FIXTURES
 from rich.console import Console
 
 from ffa import cli
+from ffa.config import load_config
 from ffa.draft.board import owner_of_pick, parse_traded_picks, traded_overrides
 from ffa.draft.session import (
+    load_recording,
     ReplaySource,
     Snapshot,
     compute_view,
@@ -276,3 +278,47 @@ def test_short_terminal_never_drops_a_candidate_silently(mock_session, recording
     wide_text = wide.export_text()
     wide.file.close()
     assert not [n for n in names if n.split()[-1][:6] not in wide_text]
+
+
+def test_a_recording_cut_off_mid_write_replays_up_to_the_cut(tmp_path):
+    lines = RECORDING.read_text().splitlines()
+    cut = tmp_path / "cut.jsonl"
+    cut.write_text("\n".join([*lines[:4], lines[4][:200]]))
+    assert len(load_recording(cut).snapshots) == 3
+
+
+@pytest.mark.parametrize("text", [None, "not json", '{"format": "x"}\nnope\n{}', "[1]\n[2]"])
+def test_an_unreadable_recording_is_an_error_and_not_a_traceback(tmp_path, capsys, text):
+    path = tmp_path / "r.jsonl"
+    if text is not None:
+        path.write_text(text)
+    assert cli.main(["draft", "replay", str(path)]) == cli.EXIT_ERROR
+
+
+def test_the_log_is_bounded_and_leaves_out_socket_chatter(tmp_path):
+    import logging
+
+    root, before = logging.getLogger(), logging.getLogger().handlers[:]
+    try:
+        cli._setup_logging(verbose=False)
+        handler = next(h for h in root.handlers if hasattr(h, "maxBytes"))
+        assert handler.maxBytes and handler.backupCount
+        assert str(tmp_path) in handler.baseFilename  # never the developer's own log
+        assert not logging.getLogger("httpcore.http11").isEnabledFor(logging.DEBUG)
+        handler.close()
+    finally:
+        root.handlers[:] = before
+
+
+def test_doctor_accepts_credentials_other_than_an_api_key(monkeypatch):
+    import anthropic
+
+    config = load_config({"SLEEPER_USERNAME": "u", "DRAFT_ID": "1"}, env_file=None)
+    built = []
+    fake = type("Fake", (), {"__init__": lambda self, **kw: built.append(kw),
+                             "models": type("M", (), {"retrieve": staticmethod(lambda m: m)})})
+    monkeypatch.setattr(anthropic, "Anthropic", fake)
+    monkeypatch.setattr(cli, "anthropic_credentials_available", lambda: True)
+    assert cli._check_anthropic(config) is None and built == [{}]
+    monkeypatch.setattr(cli, "anthropic_credentials_available", lambda: False)
+    assert "no Anthropic credentials" in cli._check_anthropic(config)

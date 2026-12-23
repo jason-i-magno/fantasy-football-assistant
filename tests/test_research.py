@@ -1,6 +1,8 @@
 """Research layer: prompt assembly, defensive parsing, budget, and the prefetch worker."""
 
 import json
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -301,3 +303,27 @@ def test_worker_skips_an_empty_shortlist(mock_session, recording):
         assert stub.calls == 0
     finally:
         worker.shutdown()
+
+
+def test_an_unexpected_error_is_a_failure_and_not_an_endless_wait(mock_session, recording):
+    view = view_for(mock_session, recording)
+    client = ResearchClient(None, "m", 5, client=FakeAnthropic(message('{"ranked": 5}')))
+    worker = ResearchWorker(client, 1)
+    assert worker.wait(view, 5) is None
+    assert worker.status(view) == "failed"
+    worker.shutdown()
+
+
+def test_a_slow_call_does_not_hold_the_process_open():
+    """`recommend` answers after five seconds; it has to exit then too."""
+    script = """
+import time, types
+from ffa.draft import research
+research.shortlist_key = lambda view: "k"
+view = types.SimpleNamespace(shortlist=types.SimpleNamespace(unavailable=None, candidates=[1]))
+client = types.SimpleNamespace(budget_left=1, research=lambda view: time.sleep(30))
+worker = research.ResearchWorker(client, 2)
+assert worker.wait(view, 0.1) is None
+worker.shutdown()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=10)

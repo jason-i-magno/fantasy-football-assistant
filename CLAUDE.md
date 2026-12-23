@@ -69,6 +69,7 @@ those as a web app for a phone on the same network).
 - `ffa/strength.py`: what each team scores a week and how much of that is signal (see
   below). Also pure: weekly scores in, a `Scoring` out, and a `backtest` that replays a
   season against itself.
+- `ffa/files.py`: `write_atomic`, for cache files that several threads write.
 - `ffa/fanout.py`: `gather`, which runs independent fetches at once and keeps the loop's
   promises -- keyed results, the first exception by key rather than by whichever thread
   lost, and nothing still running when it returns; and `start`, for the one fetch that
@@ -577,7 +578,15 @@ total still open to it -- then a picker for one team's lineup.
 - Research credentials are checked in one place, `draft/research.py::build_worker`, which
   returns `(worker, reason)` and never raises; the CLI prints the reason, the web app shows
   it on the recommendation card.
-- `cache/` (gitignored) holds the player map, logs (`ffa.log`), the kept ESPN pages
+- Anything that writes a file in `cache/` goes through `files.write_atomic`. The web app
+  builds two reports at once and both refresh the same caches, so a shared temporary name
+  fails whichever build finishes second.
+- Research threads are daemons, not a `ThreadPoolExecutor`: Python joins an executor's
+  threads at exit, which held `recommend` open for the length of a call it had given up on.
+- ESPN's rows carry no per-position reception bonus, so `translate_stats` fills in
+  `bonus_rec_rb/wr/te` from receptions. Sleeper's own column equals `rec` on every row.
+- `cache/` (gitignored) holds the player map, logs (`ffa.log`, rotated at 5 MB; the tests
+  write theirs elsewhere), the kept ESPN pages
   (`espn/`, a few megabytes, pruned to the current week) and real draft recordings
   containing real Sleeper usernames and league IDs. Scrub them before turning one into a
   test fixture.

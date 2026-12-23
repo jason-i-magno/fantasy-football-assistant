@@ -36,3 +36,9 @@ def real_draft() -> dict:
         name: json.loads((REAL_DRAFT / f"{name}.json").read_text())
         for name in ("league", "league_users", "league_drafts", "draft", "picks", "traded_picks")
     }
+
+
+@pytest.fixture(autouse=True)
+def _log_somewhere_else(tmp_path, monkeypatch):
+    """`cli.main` opens the log, and the default one belongs to whoever runs the tests."""
+    monkeypatch.setattr("ffa.cli.DEFAULT_CACHE_DIR", tmp_path / "log")

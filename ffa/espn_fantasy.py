@@ -23,7 +23,6 @@ playoff-window number free: weeks 15 to 17 are already in the payload fetched fo
 
 import json
 import logging
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -34,6 +33,7 @@ import httpx
 
 from . import __version__
 from .fanout import gather
+from .files import write_atomic
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ PAGE_SIZE = 200
 # Where revalidated pages live, under the cache directory the rest of the tool uses. The
 # version is in the filename: a change to what is kept invalidates by not matching.
 CACHE_SUBDIR = "espn"
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 DEFAULT_PAGES = 5  # ~1000 players by percent owned: every rostered player and every
                    # plausible waiver target. The whole pool is only ~1050.
 PROJECTED = 1  # statSourceId: 1 projected, 0 actual
@@ -97,6 +97,12 @@ STAT_ID_GROUPS: dict[str, tuple[int, ...]] = {
 # bucket (id 80), while Sleeper and most leagues score 0-19, 20-29 and 30-39 separately, so
 # there is no honest way to split it. `ffa/projections.py` takes kickers from Sleeper only,
 # which costs nothing: a kicker is a fixed slot with no start-or-sit decision in it.
+
+
+# Leagues with a tight-end premium score receptions a second time under a key per position.
+# Sleeper's rows carry it and ESPN's do not, so it is filled in from the receptions; left
+# out, the same player is worth less from one feed than the other for no real reason.
+RECEPTION_BONUS = {"RB": "bonus_rec_rb", "WR": "bonus_rec_wr", "TE": "bonus_rec_te"}
 
 
 class ESPNFantasyError(Exception):
@@ -152,7 +158,8 @@ def _week_stats(raw: Mapping[str, Any], season: int, week: int) -> dict[str, Any
     return _weekly_stats(raw, season, (week,)).get(week)
 
 
-def translate_stats(espn_stats: Mapping[str, Any] | None) -> dict[str, float]:
+def translate_stats(espn_stats: Mapping[str, Any] | None,
+                    position: str | None = None) -> dict[str, float]:
     """ESPN's numeric stat ids rendered as Sleeper stat keys."""
     if not espn_stats:
         return {}
@@ -170,6 +177,8 @@ def translate_stats(espn_stats: Mapping[str, Any] | None) -> dict[str, float]:
         parts = [numbers[i] for i in ids if i in numbers]
         if parts:
             out[name] = sum(parts)
+    if position in RECEPTION_BONUS and "rec" in out:
+        out[RECEPTION_BONUS[position]] = out["rec"]
     return out
 
 
@@ -206,7 +215,7 @@ def _player_for(who: _Identity, entry: Mapping[str, Any] | None) -> ESPNPlayer:
         name=who.name,
         position=who.position,
         team=who.team,
-        stats=translate_stats(entry.get("stats") if entry else None),
+        stats=translate_stats(entry.get("stats") if entry else None, who.position),
         applied_total=float(applied) if isinstance(applied, (int, float)) else None,
     )
 
@@ -274,7 +283,7 @@ def _extract(rows: Sequence[Any], season: int) -> _Page:
                 # every player in every week of every build.
                 weeks.setdefault(str(entry["scoringPeriodId"]), {
                     "applied": entry.get("appliedTotal"),
-                    "stats": translate_stats(entry.get("stats")),
+                    "stats": translate_stats(entry.get("stats"), who.position),
                 })
         players.append({"id": who.espn_id, "name": who.name, "pos": who.position,
                         "team": who.team, "weeks": weeks})
@@ -336,11 +345,8 @@ def _write_page_cache(path: Path, etag: str | None, page: _Page) -> None:
     if not etag:
         return  # nothing to revalidate against later, so nothing worth keeping
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         body = json.dumps({"rows": page.rows, "players": page.players}).encode()
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_bytes(etag.encode() + b"\n" + body)
-        os.replace(temporary, path)
+        write_atomic(path, etag.encode() + b"\n" + body)
     except OSError as exc:  # a full or read-only disk is not a reason to fail a build
         log.debug("Could not cache ESPN page %s: %s", path.name, exc)
 
@@ -376,7 +382,12 @@ def _page(client: httpx.Client, url: str, season: int, week: int, offset: int,
     except ValueError as exc:
         raise ESPNFantasyError(f"ESPN sent invalid JSON for week {week} projections.") from exc
     rows = payload.get("players") if isinstance(payload, dict) else None
-    page = _extract(rows if isinstance(rows, list) else [], season)
+    try:
+        page = _extract(rows if isinstance(rows, list) else [], season)
+    except (AttributeError, TypeError, ValueError) as exc:
+        # Reported as ESPN failing, which costs the second opinion. Anything else raised
+        # here would cost the whole build.
+        raise ESPNFantasyError(f"ESPN changed the shape of its week {week} projections.") from exc
     if path is not None:
         _write_page_cache(path, response.headers.get("etag"), page)
     return page

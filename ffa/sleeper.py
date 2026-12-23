@@ -23,7 +23,6 @@ UI. A 404 raises `SleeperNotFound` naming the ID.
 
 import json
 import logging
-import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,6 +34,7 @@ from urllib.parse import quote
 import httpx
 
 from . import __version__
+from .files import write_atomic
 from .models import FANTASY_POSITIONS
 
 log = logging.getLogger(__name__)
@@ -228,6 +228,11 @@ class SleeperClient:
             return cached
         try:
             raw = self._get_json("/players/nfl", params={"active": "true"}, what="the NFL player map")
+            players = filter_players(raw if isinstance(raw, dict) else {})
+            if not players:
+                # Kept, an empty map would be served for the rest of the day, and every
+                # player in every league would be unknown.
+                raise SleeperError("Sleeper sent an empty NFL player map.")
         except SleeperError as exc:
             if cached is None:
                 raise
@@ -236,7 +241,6 @@ class SleeperClient:
             )
             self._players = cached
             return cached
-        players = filter_players(raw if isinstance(raw, dict) else {})
         _write_players_cache(path, today, players)
         self._players = (players, today)
         return self._players
@@ -299,7 +303,7 @@ class SleeperClient:
             final = attempt == self._max_retries
             try:
                 response = self._http.get(path, params=params)
-            except httpx.TransportError as exc:
+            except httpx.RequestError as exc:  # a garbled body as well as a dropped connection
                 if final:
                     raise SleeperUnavailable(f"Could not reach Sleeper for {what}: {exc}") from exc
                 self._sleep(self._backoff * 2**attempt)
@@ -352,7 +356,8 @@ def _read_players_cache(path: Path) -> tuple[dict[str, dict[str, Any]], str] | N
 
 
 def _write_players_cache(path: Path, stamp: str, players: dict[str, dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"version": PLAYERS_CACHE_VERSION, "date": stamp, "players": players}))
-    os.replace(tmp, path)
+    body = json.dumps({"version": PLAYERS_CACHE_VERSION, "date": stamp, "players": players})
+    try:
+        write_atomic(path, body.encode())
+    except OSError as exc:  # the map is in hand; not being able to keep it costs a refetch
+        log.warning("Could not cache the player map at %s: %s", path, exc)

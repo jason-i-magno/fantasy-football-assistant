@@ -8,11 +8,12 @@ already warm by the time the user is on the clock.
 
 import json
 import logging
+import queue
 import re
 import threading
 import time
 from collections.abc import Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -309,12 +310,18 @@ class ResearchWorker:
     On every poll the caller hands over the latest view; if that shortlist hasn't been
     researched yet, a job starts immediately — during other managers' picks, which is the
     whole point. Results are cached for the session and never block the caller.
+
+    The threads are daemons rather than a `ThreadPoolExecutor`'s, which Python joins on the
+    way out whatever `shutdown` was told: `recommend` printed its answer after five seconds
+    and then sat there for up to ninety more, waiting for a call nobody wanted.
     """
 
     def __init__(self, client: ResearchClient, concurrency: int = 4):
         self._client = client
-        self._pool = ThreadPoolExecutor(max_workers=max(1, concurrency),
-                                        thread_name_prefix="ffa-research")
+        self._concurrency = max(1, concurrency)
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._closed = False
         self._lock = threading.Lock()
         self._results: dict[tuple, Research] = {}
         self._failures: dict[tuple, str] = {}
@@ -326,18 +333,31 @@ class ResearchWorker:
             return
         key = shortlist_key(view)
         with self._lock:
-            if key in self._results or key in self._pending or key in self._failures:
+            if self._closed or key in self._results or key in self._pending or key in self._failures:
                 return
             if self._client.budget_left <= 0:
                 self._failures[key] = "research budget used up"
                 return
-            self._pending[key] = self._pool.submit(self._run, key, view)
+            self._pending[key] = future = Future()
+            self._jobs.put((future, key, view))
+            if len(self._threads) < self._concurrency:
+                thread = threading.Thread(target=self._work, daemon=True,
+                                          name=f"ffa-research-{len(self._threads)}")
+                self._threads.append(thread)
+                thread.start()
+
+    def _work(self) -> None:
+        while (job := self._jobs.get()) is not None:
+            future, key, view = job
+            if future.set_running_or_notify_cancel():
+                future.set_result(self._run(key, view))
 
     def _run(self, key: tuple, view: DraftView) -> Research | None:
         try:
             result = self._client.research(view)
-        except ResearchError as exc:
-            log.warning("Research failed for pick %s: %s", view.shortlist.decision_pick_no, exc)
+        except Exception as exc:  # noqa: BLE001 - or this shortlist reads "researching" forever
+            log.warning("Research failed for pick %s: %s", view.shortlist.decision_pick_no, exc,
+                        exc_info=not isinstance(exc, ResearchError))
             with self._lock:
                 self._failures[key] = str(exc)
                 self._pending.pop(key, None)
@@ -394,7 +414,13 @@ class ResearchWorker:
         return self._client.budget_left
 
     def shutdown(self) -> None:
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        """Drop what hasn't started and let go of what has. Returns at once."""
+        with self._lock:
+            self._closed = True
+            for future in self._pending.values():
+                future.cancel()
+            for _ in self._threads:
+                self._jobs.put(None)
 
 
 def build_worker(config: Config) -> tuple["ResearchWorker | None", str | None]:

@@ -1,6 +1,7 @@
 """Sleeper client: cache policies, retries, and error messages."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 import httpx
@@ -8,11 +9,14 @@ import pytest
 
 from ffa.sleeper import (
     BASE_URL,
+    PLAYERS_CACHE_FILE,
     SleeperClient,
     SleeperError,
     SleeperNotFound,
     SleeperRateLimited,
     SleeperUnavailable,
+    _read_players_cache,
+    _write_players_cache,
     filter_players,
 )
 
@@ -239,3 +243,35 @@ def test_players_cache_from_an_older_field_set_is_refetched(tmp_path):
     players, _ = client.players()
     assert recorder.count("/v1/players/nfl") == 1  # the stale schema was ignored
     assert players["1"]["espn_id"] == 77
+
+
+def test_an_empty_player_map_is_never_kept(tmp_path):
+    """Cached, it would leave every player unknown until tomorrow."""
+    client, _ = make_client(tmp_path, {"/v1/players/nfl": [(200, {})]})
+    with pytest.raises(SleeperError, match="empty"):
+        client.players()
+    assert not (tmp_path / PLAYERS_CACHE_FILE).exists()
+
+
+def test_an_empty_player_map_falls_back_to_yesterdays(tmp_path):
+    yesterday = {"1": {"player_id": "1", "position": "RB"}}
+    _write_players_cache(tmp_path / PLAYERS_CACHE_FILE, "2026-01-01", yesterday)
+    client, _ = make_client(tmp_path, {"/v1/players/nfl": [(200, {})]})
+    assert client.players() == (yesterday, "2026-01-01")
+
+
+def test_two_builds_can_refresh_the_player_cache_at_once(tmp_path):
+    path, players = tmp_path / PLAYERS_CACHE_FILE, {str(i): {"name": "x" * 40} for i in range(3000)}
+    with ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(_write_players_cache, path, "d", players) for _ in range(40)]:
+            job.result()  # one shared temporary name raised FileNotFoundError here
+    assert _read_players_cache(path) == (players, "d")
+    assert [p.name for p in tmp_path.iterdir()] == [PLAYERS_CACHE_FILE]
+
+
+def test_a_garbled_body_is_retried_like_a_dropped_connection(tmp_path):
+    bodies = [httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"junk")),
+              httpx.Response(200, json={"season": "2026"})]
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: bodies.pop(0)),
+                        base_url="https://sleeper.test")
+    assert SleeperClient(tmp_path, http=http, sleep=lambda _: None).nfl_state()["season"] == "2026"

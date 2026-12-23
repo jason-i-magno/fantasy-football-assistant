@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import logging.handlers
 import os
 import time
 from dataclasses import replace
@@ -22,6 +23,7 @@ from .config import (
     DEFAULT_CACHE_DIR,
     Config,
     ConfigError,
+    anthropic_credentials_available,
     load_config,
 )
 from .draft.session import (
@@ -71,6 +73,9 @@ RATE_LIMIT_BACKOFF_SECONDS = 30.0
 RECOMMEND_DEADLINE_SECONDS = 5.0
 FRAME_SECONDS = 1.0  # redraw (and tick the countdown) this often between polls
 WAIVERS_SHOWN = 25
+# The web app runs for months. Three of these is the most the log ever takes up.
+LOG_BYTES = 5_000_000
+LOG_BACKUPS = 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -115,7 +120,10 @@ def cmd_doctor(args, console: Console) -> int:
     table.add_row("model", config.model)
     table.add_row("poll interval", f"{config.poll_interval_seconds:g}s")
     table.add_row("research", f"concurrency {config.research_concurrency}, budget {config.research_budget}")
-    table.add_row("anthropic key", "set" if config.anthropic_api_key else "[yellow]not set")
+    table.add_row("anthropic key", 
+                  "set" if config.anthropic_api_key
+                  else "not set, using other Anthropic credentials" if anthropic_credentials_available()
+                  else "[yellow]not set")
     console.print(table)
 
     client = SleeperClient(config.cache_dir)
@@ -171,7 +179,7 @@ def cmd_doctor(args, console: Console) -> int:
     console.print(f"[green]✓[/green] player map: {len(session.players)} fantasy-relevant players, fetched {session.players_date}")
 
     note = _check_anthropic(config)
-    console.print(f"[yellow]![/yellow] {note}" if note else f"[green]✓[/green] Anthropic API key and model {config.model} look valid")
+    console.print(f"[yellow]![/yellow] {note}" if note else f"[green]✓[/green] Anthropic credentials and model {config.model} look valid")
 
     if problems:
         console.print(f"\n[bold red]{len(problems)} problem(s) to fix before draft day.")
@@ -546,27 +554,30 @@ def _run_loop(
 
 def _check_anthropic(config: Config) -> str | None:
     """Preflight the research credentials; returns a warning string or None when healthy."""
-    if not config.anthropic_api_key:
-        return "ANTHROPIC_API_KEY is not set — `recommend` will be unavailable, `shortlist` still works."
+    if not config.anthropic_api_key and not anthropic_credentials_available():
+        return "no Anthropic credentials (ANTHROPIC_API_KEY is not set) — `recommend` will be unavailable, `shortlist` still works."
     try:
         import anthropic
     except ImportError:  # pragma: no cover - dependency is declared
         return "the `anthropic` package is not installed."
-    client = anthropic.Anthropic(api_key=config.anthropic_api_key)
     try:
+        # No key means the SDK resolves its own credentials, as the research client does.
+        client = anthropic.Anthropic(
+            **({"api_key": config.anthropic_api_key} if config.anthropic_api_key else {}))
         client.models.retrieve(config.model)
     except anthropic.AuthenticationError:
-        return "ANTHROPIC_API_KEY was rejected (401)."
+        return "the Anthropic credentials were rejected (401)."
     except anthropic.NotFoundError:
         return f"model {config.model!r} was not found — set FFA_MODEL to a model your key can use."
-    except anthropic.APIError as exc:
+    except anthropic.AnthropicError as exc:
         return f"could not reach the Anthropic API: {exc}"
     return None
 
 
 def _setup_logging(verbose: bool) -> None:
     DEFAULT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    file_handler = logging.FileHandler(DEFAULT_CACHE_DIR / "ffa.log")
+    file_handler = logging.handlers.RotatingFileHandler(
+        DEFAULT_CACHE_DIR / "ffa.log", maxBytes=LOG_BYTES, backupCount=LOG_BACKUPS)
     file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     file_handler.setLevel(logging.DEBUG)
     # Warnings go to stderr, because stdout is the output: `ffa lineup --json | jq` breaks
@@ -577,6 +588,9 @@ def _setup_logging(verbose: bool) -> None:
                                   show_time=False,
                                   level=logging.INFO if verbose else logging.WARNING)
     logging.basicConfig(level=logging.DEBUG, handlers=[file_handler, console_handler], force=True)
+    # A line per socket event, which was five lines in six of the log and none of its use.
+    # `httpx` still logs one line a request.
+    logging.getLogger("httpcore").setLevel(logging.INFO)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
