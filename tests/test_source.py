@@ -20,7 +20,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from ffa.espn_fantasy import ESPNFantasyError, ESPNPlayer
-from ffa.lineup.source import load_advice
+from ffa.lineup.source import LineupUnavailable, _starters_for_week, load_advice
+from ffa.lineup.ui import odds_basis
+from ffa.sleeper import SleeperNotFound, SleeperRateLimited, SleeperUnavailable
 
 NOW = datetime(2026, 11, 12, 18, 0, tzinfo=timezone.utc)  # a Thursday
 SEASON = 2026
@@ -263,3 +265,47 @@ def test_a_league_with_no_scoring_settings_says_so():
                                        "settings": {"waiver_day_of_week": 2}}
     with pytest.raises(Exception, match="no scoring settings"):
         build(client)
+
+
+# -- a race, a lineup and a season that are what they say they are ------------------------
+
+
+def test_the_race_still_draws_once_the_fantasy_playoffs_are_being_scored():
+    """`last_scored_leg` runs on through the playoffs; the table stops at the regular season."""
+    client = FakeSleeper(state_week=10, last_scored=9, playoff_start=9)
+    _, view, _ = build(client)
+    assert not view.playoffs.notes
+    assert view.playoffs.weeks_left == ()
+    assert odds_basis(view.playoffs).startswith("settled")
+    assert [(t.roster_id, t.summary) for t in view.playoffs.teams] == [(3, "in"), (4, "in")]
+
+
+@pytest.mark.parametrize("error", [SleeperRateLimited("429", None), SleeperNotFound("404"),
+                                   SleeperUnavailable("503")])
+def test_an_unreadable_week_of_fixtures_stops_the_race_and_not_the_lineup(error):
+    class Flaky(FakeSleeper):
+        def matchups(self, league_id, week):
+            if week in (11, 12):
+                raise error
+            return super().matchups(league_id, week)
+
+    advice, view, _ = build(Flaky())
+    assert advice.lines
+    assert not view.playoffs.teams
+    assert "weeks 11, 12" in view.playoffs.notes[0]
+
+
+def test_a_finished_league_is_not_advised_on_an_nfl_week_it_does_not_play():
+    client = FakeSleeper(state_week=10, last_scored=9, playoff_start=9)  # one round: week 9
+    with pytest.raises(LineupUnavailable, match="ended in week 9"):
+        build(client, kickoffs=kickoffs_through(9))
+
+
+def test_the_lineup_as_set_comes_from_the_roster_being_advised():
+    """Co-owning one team must not put its lineup on the card of the team you own."""
+    rosters = [{"roster_id": 1, "owner_id": "u2", "co_owners": ["u1"]},
+               {"roster_id": 2, "owner_id": "u1"}]
+    matchups = [{"roster_id": 1, "starters": ["theirs"]},
+                {"roster_id": 2, "starters": ["a", None, "c"]}]
+    assert _starters_for_week(matchups, "u1", rosters) == ["a", "0", "c"]
+    assert _starters_for_week(matchups, "nobody", rosters) is None

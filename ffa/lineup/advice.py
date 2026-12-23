@@ -23,7 +23,7 @@ from datetime import datetime
 
 from ..models import Player, to_int
 from ..projections import SLEEPER_ONLY_POSITIONS, SPREAD_FLAG, Projection
-from ..roster import active_slots, reserved, starting_slots
+from ..roster import active_slots, eligible_positions, reserved, starting_slots
 from ..waivers.status import FREE_AGENT, ROSTERED, WaiverReport, WaiverStatus
 from .optimal import Lineup, Seat, best_lineup
 
@@ -57,6 +57,10 @@ MIN_WATCH_GAIN = 0.1
 # projections inside a tenth of a point are the same number, and "go change your lineup" is
 # the wrong conclusion to draw from one.
 MIN_SWAP_GAIN = 0.1
+# Added to every current starter when the lineup is solved, and taken back out of the total.
+# Two players projecting the same are otherwise split by player id, which reads as advice to
+# bench one zero for another. Far below MIN_SWAP_GAIN even across a whole lineup.
+INCUMBENT_EDGE = 1e-4
 # What one fantasy playoff week is worth, counted in regular-season weeks, when valuing a
 # player beyond this Sunday. A roster spot carried into December is carried for the weeks
 # that decide the league; two is the mildest number that says so out loud.
@@ -82,7 +86,7 @@ class PlayerLine:
     locked: bool = False  # his game has kicked off; Sleeper will not let him move
     reserved: str | None = None  # "IR"/"TAXI" when held off the active roster, else None
     reasons: tuple[str, ...] = ()  # why his points are what they are
-    keep: float = 0.0  # the stale season row per game; the floor on what dropping him costs
+    keep: float = 0.0  # what dropping him costs per week from here; see `Horizon.keep`
     rest: float | None = None  # fresh per game over every week still to play
     playoff: float | None = None  # per game over the league's remaining playoff weeks
 
@@ -359,6 +363,12 @@ def _swaps(current: Lineup, optimal: Lineup, lines: Mapping[str, PlayerLine]) ->
     receiver in WR where you had him in FLEX. Reported seat-wise, that reads as two
     confident swaps worth half a point each on a week where the real gain is zero. Only a
     change to the *set* of starters is a change at all.
+
+    Each arrival is paired with a departure who could have filled the same slot, so a back is
+    not reported as coming in "for" a kicker. Such a pair never loses points -- the solver
+    would have kept the better man in that slot -- but whoever is left over is paired by
+    points alone, and if that ever produces a loss the plain points order is used throughout,
+    where every pair is a gain because the optimal set dominates any other.
     """
     coming = sorted(
         (l for pid in optimal.started - current.started if (l := lines.get(pid))),
@@ -368,9 +378,12 @@ def _swaps(current: Lineup, optimal: Lineup, lines: Mapping[str, PlayerLine]) ->
         (l for pid in current.started - optimal.started if (l := lines.get(pid))),
         key=lambda l: (-l.points, l.player.name),
     )
+    pairs = _pair(coming, leaving, optimal)
+    if any(was is not None and into.points < was.points - INCUMBENT_EDGE for into, was in pairs):
+        pairs = [(into, leaving[i] if i < len(leaving) else None)
+                 for i, into in enumerate(coming)]
     out: list[Swap] = []
-    for index, into in enumerate(coming):
-        was = leaving[index] if index < len(leaving) else None
+    for into, was in pairs:
         seat = optimal.seat_of(into.player_id)
         gain = into.points - (was.points if was is not None else 0.0)
         out.append(Swap(
@@ -378,6 +391,25 @@ def _swaps(current: Lineup, optimal: Lineup, lines: Mapping[str, PlayerLine]) ->
             out=was, into=into, gain=gain,
         ))
     return tuple(sorted(out, key=lambda s: -s.gain))
+
+
+def _pair(
+    coming: Sequence[PlayerLine], leaving: Sequence[PlayerLine], optimal: Lineup
+) -> list[tuple[PlayerLine, PlayerLine | None]]:
+    """Match each arrival to a departure who fits the slot he takes, then to anyone left."""
+    left = list(leaving)
+    matched: dict[str, PlayerLine | None] = {}
+    for into in coming:
+        seat = optimal.seat_of(into.player_id)
+        allowed = eligible_positions(seat.slot) if seat else frozenset()
+        was = next((l for l in left if allowed.intersection(l.player.fantasy_positions)), None)
+        if was is not None:
+            matched[into.player_id] = was
+            left.remove(was)
+    for into in coming:
+        if into.player_id not in matched:
+            matched[into.player_id] = left.pop(0) if left else None
+    return [(into, matched[into.player_id]) for into in coming]
 
 
 # Two drops whose effect on this week differs by less than this are the same drop, and the
@@ -477,18 +509,19 @@ def build_advice(
     unstartable = [pid for pid, line in lines.items()
                    if (line.locked and not line.starting) or line.reserved]
 
+    started = current.started
     optimal = best_lineup(
-        slots, points, eligibility,
-        roster=set(lines), pinned=pinned, unavailable=unstartable,
+        slots, {pid: p + INCUMBENT_EDGE if pid in started else p for pid, p in points.items()},
+        eligibility, roster=set(lines), pinned=pinned, unavailable=unstartable,
     )
+    optimal = replace(optimal, total=sum(points.get(pid, 0.0) for pid in optimal.started))
     # Judge the threshold on the week as a whole. The set-based diff below reports only real
     # changes, so if the whole week is worth a rounding error there is nothing to report.
     swaps = _swaps(current, optimal, lines) if optimal.total - current.total >= MIN_SWAP_GAIN else ()
 
     shared = dict(
         report=report, statuses=statuses, players=players, projections=projections,
-        lines=lines, slots=slots, kickoffs=kickoffs, pinned=pinned,
-        unstartable=unstartable, horizon=horizon,
+        lines=lines, slots=slots, kickoffs=kickoffs, horizon=horizon,
         # Only the active roster, on both sides: a reserve slot is extra capacity, so a
         # player on IR is not occupying the spot an add needs and does not make the bench
         # full. Sleeper keeps that capacity in `settings.reserve_slots` rather than in
@@ -498,14 +531,20 @@ def build_advice(
     )
     adds = _candidates(
         values={pid: l.points for pid, l in lines.items()},
-        basis="week", max_adds=max_adds, floor=MIN_ADD_GAIN, **shared,
+        basis="week", max_adds=max_adds, floor=MIN_ADD_GAIN,
+        pinned=pinned, unstartable=unstartable, **shared,
     )
     taken = {c.line.player_id for c in adds}
     watch = tuple(
         c for c in _candidates(
             values={pid: l.keep for pid, l in lines.items()},
             basis="season", max_adds=max_adds + len(taken),
-            floor=MIN_WATCH_GAIN, **shared,
+            floor=MIN_WATCH_GAIN,
+            # This week's locks are over by Wednesday and say nothing about the rest of the
+            # season. Applied here they hid your own locked bench on a Sunday night, and
+            # made a claim look worth what the player already on it is worth.
+            pinned={}, unstartable=[pid for pid, l in lines.items() if l.reserved],
+            **shared,
         )
         if c.line.player_id not in taken
     )[:MAX_WATCH]
@@ -531,6 +570,19 @@ def build_advice(
         notes=tuple(notes),
     )
 
+
+
+def _in_time(status: WaiverStatus, kickoffs: Mapping[str, datetime], now: datetime) -> bool:
+    """Could he be on this roster before his own game kicks off this week?
+
+    A player whose game has started, or who clears waivers after it does, still carries a
+    projection for the week and cannot score a point of it for you. He may well be worth
+    owning, which is the watchlist's question and not this one.
+    """
+    kickoff = kickoffs.get(status.player.team or "")
+    if kickoff is None or kickoff <= now:
+        return False
+    return status.clears_at is None or status.clears_at < kickoff
 
 
 def _candidates(
@@ -592,6 +644,8 @@ def _candidates(
         if projection is None or not projection.playable or not player.team:
             continue
         if not player.active or not player.can_play:
+            continue
+        if basis == "week" and not _in_time(status, kickoffs, report.now):
             continue
         value = projection.points if basis == "week" else horizon.later(projection)
         if value <= 0:

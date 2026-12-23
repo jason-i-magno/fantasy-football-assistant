@@ -835,3 +835,73 @@ def test_the_watchlist_keeps_the_lower_bar_it_had():
     advice = build_advice(**world)
     assert [c.line.player_id for c in advice.adds] == [], "not worth a claim this week"
     assert "later" in [c.line.player_id for c in advice.watch], "but worth watching"
+
+
+# -- moves that cannot pay off this week -------------------------------------------------
+
+
+def _sunday_evening():
+    """KC played yesterday; everyone else kicks off in two hours."""
+    return SUNDAY - timedelta(hours=2), {**KICKOFFS, "KC": SUNDAY - timedelta(days=1)}
+
+
+def test_a_player_whose_game_has_started_is_not_an_add_for_this_week():
+    """His projection for the week is still in the feed, and none of it can be scored."""
+    now, kickoffs = _sunday_evening()
+    advice = build_advice(**roster_world(
+        SETTLED_STARTERS, SETTLED_BENCH, now=now, kickoffs=kickoffs,
+        free_agents=[("gone", "RB", 25.0, 25.0, "KC")]))
+    assert not advice.adds
+    assert [c.line.player_id for c in advice.watch] == ["gone"]  # still worth owning
+
+
+@pytest.mark.parametrize("clears_at, expected", [
+    (SUNDAY - timedelta(hours=1), ["fa"]),
+    (SUNDAY + timedelta(hours=1), []),
+])
+def test_an_add_has_to_clear_waivers_before_his_own_kickoff(clears_at, expected):
+    advice = build_advice(**roster_world(
+        SETTLED_STARTERS, SETTLED_BENCH,
+        free_agents=[("fa", "RB", 25.0, 25.0, "SF",
+                      {"status": WAIVERS, "clears_at": clears_at})]))
+    assert [c.line.player_id for c in advice.adds] == expected
+
+
+def test_this_weeks_locks_do_not_reach_the_watchlist():
+    """A locked bench player is unavailable on Sunday and yours for the rest of the season.
+
+    Solved without him, a free agent no better than he is looks like an upgrade.
+    """
+    now, kickoffs = _sunday_evening()
+    bench = [("mine", "RB", 0.0, 16.0, "KC"), ("wr4", "WR", 6.0, 6.0)]
+    free = [("fa", "RB", 0.1, 12.5)]
+    unlocked = build_advice(**roster_world(SETTLED_STARTERS, bench, free_agents=free))
+    locked = build_advice(**roster_world(SETTLED_STARTERS, bench, free_agents=free,
+                                         now=now, kickoffs=kickoffs))
+    assert locked.lines["mine"].locked
+    gains = [[(c.line.player_id, round(c.gain, 2)) for c in a.watch] for a in (unlocked, locked)]
+    assert gains[0] == gains[1]
+
+
+def test_a_swap_worth_nothing_is_not_listed_beside_a_real_one():
+    """Two idle kickers are the same kicker, and a back does not come in for either."""
+    starters = [("z_rb", "RB", 0.0, 9.0) if s[0] == "rb1"
+                else ("z_k", "K", 0.0, 5.0) if s[0] == "k" else s for s in SETTLED_STARTERS]
+    advice = build_advice(**roster_world(
+        starters, [("rb3", "RB", 9.0, 9.0), ("a_k", "K", 0.0, 1.0)]))
+    assert [(s.into.player_id, s.out.player_id, s.gain) for s in advice.swaps] == [
+        ("rb3", "z_rb", 9.0)]
+    assert advice.gain == pytest.approx(9.0)
+
+
+def test_swaps_pair_players_who_fit_the_slot_and_never_lose_points():
+    rng = random.Random(7)
+    for _ in range(150):
+        def some(prefix, count):
+            return [(f"{prefix}{i}", rng.choice(("RB", "WR", "TE")), rng.randint(0, 20), 1.0)
+                    for i in range(count)]
+        starters = [(s[0], s[1], rng.randint(0, 20), 1.0) for s in SETTLED_STARTERS]
+        advice = build_advice(**roster_world(starters, some("b", 5)))
+        assert all(s.gain > -0.01 for s in advice.swaps)
+        assert sum(s.gain for s in advice.swaps) == pytest.approx(
+            advice.gain if advice.swaps else 0.0, abs=0.01)

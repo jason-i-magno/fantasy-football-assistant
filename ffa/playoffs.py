@@ -285,7 +285,7 @@ def scored_weeks(settings: Mapping, *, final_week: int | None = None) -> tuple[i
     return tuple(range(start, end + 1))
 
 
-def reconciles(settings: Mapping, *, played: int) -> bool:
+def reconciles(settings: Mapping, *, played: int, final_week: int | None = None) -> bool:
     """Does the published boundary agree with the games the table says have been played?
 
     `last_scored_leg` and `start_week` are both undocumented, like everything else here, so
@@ -293,11 +293,17 @@ def reconciles(settings: Mapping, *, played: int) -> bool:
     be exactly the games in the table. Both `.env` leagues reconcile, one of them only
     because `start_week` is 2. A league that does not gets a note on the card instead of a
     number quietly built on the wrong week.
+
+    `last_scored_leg` keeps counting through the fantasy playoffs and the table does not, so
+    it is cut at `final_week`: without that every league stopped reconciling the moment its
+    first playoff week was scored, and the race refused to draw a table already settled.
     """
     start = to_int(settings.get("start_week")) or 1
     last_scored = to_int(settings.get("last_scored_leg"))
     if last_scored is None:
         return False
+    if final_week is not None:
+        last_scored = min(last_scored, final_week)
     return max(0, last_scored - max(1, start) + 1) == played
 
 

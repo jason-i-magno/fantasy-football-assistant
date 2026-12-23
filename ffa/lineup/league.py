@@ -249,9 +249,17 @@ def race(
     blocked = unsupported(settings)
     if blocked is None and not spots:
         blocked = "this league publishes no playoff size, so there is no cut line to count to"
-    if blocked is None and not reconciles(settings, played=max((s.played for s in table), default=0)):
+    if blocked is None and not reconciles(settings, final_week=final_week,
+                                          played=max((s.played for s in table), default=0)):
         blocked = ("Sleeper's last-scored week does not square with the games in the table, "
                    "so which weeks are still open cannot be pinned down")
+    # A week with no fixtures is a week that could not be read, never a week with no games.
+    # Solved without it, the clinch numbers would be guarantees about a shorter season.
+    missing = [week for week in weeks if not games(schedule, (week,))]
+    if blocked is None and missing:
+        blocked = (f"Sleeper sent no fixtures for week{'s' if len(missing) > 1 else ''} "
+                   f"{', '.join(map(str, missing))}, and what a team needs depends on every "
+                   "game left")
     if blocked is not None:
         return PlayoffPicture(spots=spots, final_week=final_week, weeks_left=weeks,
                               games_left=0, trials=0, notes=(blocked,))
