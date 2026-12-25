@@ -1,8 +1,8 @@
 # Backlog
 
 From a full read of the repository on 2026-12-23. Every bug below was shown to happen on the
-code as it was, by a live run, a test that fails there or a browser, except W4 and W5, which were found
-by reading.
+code as it was, by a live run, a test that fails there or a browser, except W4 and W5, which
+were found by reading.
 
 Priority: **P1** gives a wrong answer or breaks a feature, **P2** is wrong in a narrower
 case or degrades badly, **P3** is an improvement.
@@ -51,10 +51,17 @@ Addressed in #35.
 | C9 | P3 | ESPN projections omit per-position reception bonuses, so TE-premium leagues blend a short number. |
 | C10 | P3 | A dual-eligible player can hold the only slot a teammate fits, inventing an open starter in the draft tool. |
 
-## Not started
+## Tests
+
+Addressed in #37.
 
 | ID | P | Item |
 |----|---|------|
 | N1 | P3 | `app.js` has no behavioural tests. A headless-browser check would have caught W1 to W3. |
+
+## Not started
+
+| ID | P | Item |
+|----|---|------|
 | N2 | P3 | Store each week's projections, so `PROJECTION_WEIGHT` in `strength.py` can be measured instead of assumed. |
 | N3 | P3 | Model custom daily waivers, league-median games and divisions, which are refused today. |
