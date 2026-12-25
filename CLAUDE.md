@@ -13,6 +13,8 @@ nothing depends on the free-threaded build beyond being faster on it.
 uv sync                                          # install deps into .venv
 uv run pytest                                    # full suite, offline, ~8s
 uv run pytest tests/test_board.py::test_name     # one test (or -k PATTERN)
+uv run --isolated --group browser --python 3.14+gil playwright install --only-shell chromium   # once
+uv run --isolated --group browser --python 3.14+gil pytest tests/test_browser.py   # the phone UI in a real browser
 uv run ffa draft replay tests/fixtures/replay_mock_12team.jsonl --snapshot 2   # offline smoke test of the whole pipeline
 uv run ffa draft doctor                          # live: validate .env, resolve IDs, dump raw draft settings
 uv run ffa waivers --league ID --player NAME     # live: free agent or on waivers, and until when
@@ -34,7 +36,8 @@ exit is not restarted, so that leaves the service stopped, and nothing brings th
 at the next boot. A server of your own for testing goes on a port of its own (`--port`).
 
 `main` is protected: changes land through pull requests, and the `tests` check
-(`.github/workflows/tests.yml`, pytest on 3.11, 3.14 and free-threaded 3.14t) must pass to
+(`.github/workflows/tests.yml`, pytest on 3.11, 3.14 and free-threaded 3.14t, then the
+browser tests) must pass to
 merge. CI runs with `--locked`, so a dependency change must ship with its updated
 `uv.lock`. Auto-merge is enabled on the repository, so `gh pr merge <n> --squash --auto`
 queues the merge against that check rather than waiting on it -- GitHub merges when it
@@ -527,9 +530,13 @@ total still open to it -- then a picker for one team's lineup.
   `ffa/web/static` by a `is_relative_to` check — keep both when adding routes.
 - Tests drive the app in-process through `httpx.WSGITransport` with a recording behind the
   draft feed and `FakeSleeper` behind the waivers feed, so `tests/test_web.py` stays offline
-  and sub-second like everything else. The JS still has no test of its own: what holds it
-  honest is that it only calls routes that exist and only reads fields the payloads send
-  (above). Neither says the rendering is right, so screenshot it if you change that.
+  and sub-second like everything else.
+- `tests/test_browser.py` drives `app.js` in headless Chromium against a real server over the
+  same fakes: the token, switching league, late answers, refreshing. A plain `uv run pytest`
+  **skips** it, because Playwright lives in the `browser` dependency group and crashes on
+  free-threaded Python -- so run it by name (see Commands) after touching `ffa/web/`. CI sets
+  `FFA_REQUIRE_BROWSER`, which makes that skip a failure. It checks behaviour and not looks,
+  so still screenshot a change to the rendering.
   `UI_READS_NOT_IN_FIXTURES` is the escape hatch for a field no fixture can produce, and
   it is empty -- keep it that way if you can, because everything on it is a field nothing
   checks.

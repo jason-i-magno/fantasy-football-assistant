@@ -15,6 +15,9 @@ ffa = "ffa.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
+# Only for tests/test_browser.py, and out of `dev` because it does not run on the
+# free-threaded interpreter this project defaults to.
+browser = ["playwright>=1.56"]
 
 [build-system]
 requires = ["hatchling"]
