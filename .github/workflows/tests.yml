@@ -28,11 +28,16 @@ jobs:
       # The phone UI, driven in a real browser. `+gil` because Playwright crashes on a
       # free-threaded build, which a bare 3.14 can resolve to. FFA_REQUIRE_BROWSER turns
       # the skip these tests take without a browser into a failure.
+      #
+      # Without --with-deps: the runner image ships Chrome, so the libraries are already
+      # there, and apt spent over four minutes on a slow mirror fetching them again.
       - name: install Chromium for the browser tests
+        timeout-minutes: 3
         run: >-
           uv run --isolated --locked --group browser --python 3.14+gil
-          playwright install --with-deps --only-shell chromium
+          playwright install --only-shell chromium
       - name: browser tests of the web app
+        timeout-minutes: 3
         env:
           FFA_REQUIRE_BROWSER: "1"
         run: >-
