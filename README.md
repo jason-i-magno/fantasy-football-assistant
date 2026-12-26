@@ -286,6 +286,10 @@ with the clone's path and uv's.
 
 ```bash
 uv run pytest
+
+# The phone UI in headless Chromium; skipped by the line above. The first command is once only.
+uv run --isolated --group browser --python 3.14+gil playwright install --only-shell chromium
+uv run --isolated --group browser --python 3.14+gil pytest tests/test_browser.py
 ```
 
 Fixtures in `tests/fixtures/`:
