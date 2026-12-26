@@ -222,6 +222,14 @@ to get wrong, in the order they bite:
   against the adds worth having at 1.55 and 0.51. Raising it also moved that player to the
   watchlist, where he reads as worth owning rather than worth claiming, which is the
   distinction the single floor could not draw.
+- **An add has to be able to play this week.** An unrostered player whose game has kicked
+  off keeps his projection for the week, and so does one who clears waivers after his own
+  kickoff; neither can score a point of it for you. `_in_time` keeps both off the add list
+  and leaves them to the watchlist -- which in turn ignores this week's locks, because your
+  locked bench player is still yours in December.
+- **A tie goes to the starter you already have.** Equal projections used to be split by
+  player id, which listed swaps worth 0.0. `INCUMBENT_EDGE` settles ties for the incumbent
+  and is taken back out of the total, and each swap pairs players who fit the same slot.
 - **A diff of starting *sets*, not of seats.** A lineup scores the same however its eligible
   players are spread across eligible slots, so a seat-wise comparison reports confident
   swaps worth nothing on a week whose real gain is zero.
@@ -386,6 +394,12 @@ League tab and `ffa lineup --teams` draw the same numbers.
   nobody will ever play. `last_scored_leg` and `start_week` answer all three without reading
   a matchup, and `reconciles` checks them against the games in the table, because both
   fields are undocumented. Only the open weeks are fetched.
+- **`last_scored_leg` does not stop at the regular season; the table does.** `reconciles`
+  cuts it at `final_week`. Until it did, the race refused to draw in every league from the
+  first scored playoff week on.
+- **A week with no fixtures was not read.** `source._matchups` turns a failed fetch into an
+  empty week so the lineup survives it, and `race` then refuses by name: a clinch number
+  solved without that week is a guarantee about a shorter season.
 - **Playoff weeks are not regular-season games.** Weeks 15-17 come back from the matchups
   endpoint fully paired and identical in shape to a real fixture. Counted in, they add three
   rounds of games anyone can still win a place with. `regular_season_end` is the cut.

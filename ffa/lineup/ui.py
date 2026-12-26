@@ -58,7 +58,7 @@ def header(advice: LineupAdvice, sources: LineupSources) -> RenderableType:
         )
         lines.append(Text(
             f"{spans} -- both projected game by game and re-scored here, not Sleeper's "
-            f"preseason season row. That row is still the floor under a drop.",
+            f"preseason season row.",
             style="dim",
         ))
     where = "Sleeper (RotoWire)" + (" blended with ESPN" if sources.espn else " only")
@@ -398,6 +398,8 @@ def odds_basis(picture: PlayoffPicture) -> str:
     scoring has not separated its teams is back to coin flips, and the card should say so
     rather than let a reader assume a model is at work.
     """
+    if picture.teams and not picture.games_left:
+        return "settled: every regular-season game has been played"
     scoring = picture.scoring
     if scoring is None:
         return "if every game left were a coin flip"

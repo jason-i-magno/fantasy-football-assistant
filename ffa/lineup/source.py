@@ -30,9 +30,16 @@ from ..projections import (
     playoff_weeks,
     weekly_projections,
 )
-from ..sleeper import SleeperClient
+from ..sleeper import SleeperClient, SleeperError, SleeperNotFound
 from ..waivers.status import LAST_REGULAR_WEEK, build_report
-from .advice import Horizon, LineupAdvice, build_advice, target_week
+from .advice import (
+    Horizon,
+    LineupAdvice,
+    NoRosterError,
+    build_advice,
+    resolve_roster,
+    target_week,
+)
 from .league import LeagueView, build_league_view
 
 log = logging.getLogger(__name__)
@@ -181,13 +188,21 @@ def load_advice(
             "No NFL games are left in the weeks around Sleeper's current week, so there is "
             "no lineup to set. Check back next season."
         )
+    final_week = _final_week(settings)
+    if week > final_week and (to_int(settings.get("playoff_teams")) or 0) > 1:
+        # The NFL plays on after most fantasy leagues finish. Only when the league says how
+        # big its bracket is: without that the last week is a guess, and refusing on a guess
+        # would hide advice somebody still needs.
+        raise LineupUnavailable(
+            f"This league's season ended in week {final_week}, so there is no lineup left to set."
+        )
     kickoffs = schedules[week]
     # Two windows, both built only from weeks still to be played. The fantasy playoffs are
     # a separate question from the rest of the season -- a player can be worth a point a
     # week in one and nothing in the other, because the schedule is different -- and
     # neither of them is Sleeper's season row, which was written in August.
     window = tuple(w for w in playoff_weeks(settings) if w >= week)
-    rest = tuple(range(week, _final_week(settings) + 1))
+    rest = tuple(range(week, final_week + 1))
 
     # Collected last: by now it has had the scoreboards, the report and the whole wave
     # above to finish in.
@@ -301,12 +316,18 @@ def _week_points(entries: Sequence[Mapping]) -> dict[int, float]:
 
 
 def _matchups(client: SleeperClient, league_id: str, week: int) -> list[dict]:
-    """The week's matchups, or nothing. Sleeper has not always built them yet."""
+    """The week's matchups, or nothing. Sleeper has not always built them yet.
+
+    A failure is not worth losing the lineup over, but it is not silence either: it is
+    logged, and `league.race` refuses to call anything guaranteed on a week that is missing.
+    """
     try:
         return client.matchups(league_id, week) or []
-    except Exception as exc:  # a missing matchup is normal before Sleeper builds the week
+    except SleeperNotFound as exc:  # normal before Sleeper builds the week
         log.debug("No matchups for week %s: %s", week, exc)
-        return []
+    except SleeperError as exc:
+        log.warning("Could not read week %s matchups: %s", week, exc)
+    return []
 
 
 def _starters_for_week(matchups, user_id: str, rosters) -> list[str] | None:
@@ -316,17 +337,16 @@ def _starters_for_week(matchups, user_id: str, rosters) -> list[str] | None:
     week being advised on. The matchup for the target week carries the lineup that will
     actually play, so it wins when it exists; before Sleeper creates it, the roster's own
     list is the best available answer.
+
+    The roster comes from `resolve_roster`, the same rule `build_advice` uses: a second rule
+    here gave a manager who co-owns one team and owns another the wrong team's lineup.
     """
-    roster_id = None
-    for roster in rosters:
-        owners = {str(roster.get("owner_id") or "")} | {str(c) for c in (roster.get("co_owners") or ())}
-        if user_id in owners:
-            roster_id = roster.get("roster_id")
-            break
-    if roster_id is None:
-        return None
+    try:
+        roster_id = to_int(resolve_roster(rosters, user_id).get("roster_id"))
+    except NoRosterError:
+        return None  # `build_advice` raises the same thing, with a message
     for entry in matchups or ():
-        if entry.get("roster_id") == roster_id:
-            starters = [str(p) for p in (entry.get("starters") or ()) if p]
-            return starters or None
+        if roster_id is not None and to_int(entry.get("roster_id")) == roster_id:
+            # Position in this list is the slot, so an empty one is kept as Sleeper's "0".
+            return [str(p) if p else "0" for p in (entry.get("starters") or ())] or None
     return None
