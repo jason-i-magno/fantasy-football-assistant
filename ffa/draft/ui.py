@@ -170,7 +170,8 @@ def research_panel(view: DraftView, research=None, status: str = "off") -> Panel
     """The recommendation, once research lands. Scarcity lives underneath it."""
     parts: list[RenderableType] = []
     if status == "off":
-        parts.append(Text("Research off (no ANTHROPIC_API_KEY).", style="dim italic"))
+        reason = f": {view.research_note}" if view.research_note else ""
+        parts.append(Text(f"Research off{reason}.", style="dim italic"))
     elif research is None:
         label = {
             "researching": "Researching candidates…",

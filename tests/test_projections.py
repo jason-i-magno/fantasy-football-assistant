@@ -9,6 +9,7 @@ import json
 import httpx
 import pytest
 
+from ffa import espn_fantasy as ef
 from ffa import projections as proj
 from ffa.espn_fantasy import (
     ESPNPlayer,
@@ -650,3 +651,18 @@ def test_without_a_shared_set_every_window_still_says_it(caplog):
         proj.average_per_game(rows, weeks)
         proj.average_per_game(rows, weeks)
     assert len([r for r in caplog.records if "implausible" in r.getMessage()]) == 2
+
+
+@pytest.mark.parametrize("position, key", [("TE", "bonus_rec_te"), ("RB", "bonus_rec_rb"),
+                                           ("WR", "bonus_rec_wr")])
+def test_espn_receptions_fill_in_the_premium_for_the_position(position, key):
+    assert ef.translate_stats({"53": 5.0}, position) == {"rec": 5.0, key: 5.0}
+
+
+def test_a_malformed_espn_payload_is_an_espn_failure():
+    """Only `ESPNFantasyError` costs the second opinion alone; anything else costs the build."""
+    http = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"players": [
+            {"id": 1, "player": {"defaultPositionId": 2, "stats": ["not a row"]}}]})))
+    with pytest.raises(ef.ESPNFantasyError, match="shape"):
+        ef.fetch_weeks(2026, [9], http=http, pages=1)

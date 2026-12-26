@@ -1,9 +1,14 @@
 """Roster requirements, slot filling, need weights, and the shortlist guardrails."""
 
+import itertools
 import json
+import random
+from dataclasses import replace
 import pytest
 from conftest import FIXTURES
 from helpers import make_player
+
+from ffa.roster import eligible_positions
 
 from ffa.draft.needs import (
     NEED_BENCH,
@@ -263,3 +268,38 @@ def test_a_healthy_replacement_takes_the_slot_from_an_injured_starter():
     benched = [s.player.player_id for s in roster.slots if s.slot == "BN" and s.filled]
     assert benched == ["bowers"]
     assert all(s.player.can_play for s in roster.slots if s.is_starter and s.filled)
+
+
+def test_a_dual_eligible_player_makes_room_for_one_who_is_not():
+    """The RB/WR drafted first must not hold the only slot the plain RB fits."""
+    req = parse_roster_positions(["RB", "WR", "BN"])
+    dual = replace(make_player("d", "RB", 1), fantasy_positions=("RB", "WR"))
+    fill = fill_roster(req, [dual, make_player("r", "RB", 2)])
+    assert [s.player.player_id for s in fill.slots if s.is_starter] == ["r", "d"]
+    assert fill.unfilled_starter_slots == ()
+
+
+def test_seating_fills_as_many_slots_as_any_arrangement_could():
+    """Against brute force: no roster may show an open starter that a reshuffle would fill."""
+    rng = random.Random(3)
+    slots = ["RB", "WR", "TE", "FLEX", "REC_FLEX", "WRRB_FLEX"]
+    for _ in range(200):
+        seats = rng.sample(slots, 4)
+        players = []
+        for i in range(rng.randint(1, 5)):
+            positions = tuple(rng.sample(["RB", "WR", "TE"], rng.choice((1, 1, 2))))
+            players.append(replace(make_player(str(i), positions[0], i + 1),
+                                   fantasy_positions=positions))
+        fill = fill_roster(parse_roster_positions(seats), players)
+        filled = sum(s.is_starter and s.filled for s in fill.slots)
+        padded = [*players, *[None] * len(seats)]
+        best = max(sum(p is not None and bool(eligible_positions(s) & set(p.fantasy_positions))
+                       for s, p in zip(seats, order))
+                   for order in itertools.permutations(padded, len(seats)))
+        assert filled == best
+
+
+def test_nobody_sits_in_a_flex_while_his_own_slot_is_open():
+    req = parse_roster_positions(["FLEX", "RB", "WR", "BN"])
+    fill = fill_roster(req, [make_player("w", "WR", 1), make_player("r", "RB", 2)])
+    assert fill.unfilled_starter_slots == ("FLEX",)

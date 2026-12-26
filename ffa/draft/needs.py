@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..models import FANTASY_POSITIONS, Player, RosterSlot
-from ..roster import BENCH, FLEX_ELIGIBILITY
+from ..roster import BENCH, FLEX_ELIGIBILITY, eligible_positions
 
 log = logging.getLogger(__name__)
 
@@ -138,24 +138,9 @@ def fill_roster(requirements: RosterRequirements, players: Sequence[Player]) -> 
     # Only players who can take the field are seated in a starting slot. An Out/IR player
     # goes to the bench, where he belongs, instead of holding a slot a healthy replacement
     # should have — and instead of hiding a hole the needs model has to report.
-    leftover = []
-    for player in (p for p in players if p.can_play):
-        positions = (player.position, *(p for p in player.fantasy_positions if p != player.position))
-        seat = next(
-            (s for pos in positions for s in starters if s[0] == pos and s[1] is None),
-            None,
-        )
-        if seat is None:
-            leftover.append(player)
-        else:
-            seat[1] = player
-
-    open_flex = [(i, seat[0]) for i, seat in enumerate(starters)
-                 if seat[0] in FLEX_ELIGIBILITY and seat[1] is None]
-    seated = _seat_flex([name for _, name in open_flex], leftover)
-    for seat_index, player_index in seated.items():
-        starters[open_flex[seat_index][0]][1] = leftover[player_index]
-    taken = set(seated.values())
+    healthy = [player for player in players if player.can_play]
+    for seat_index, player_index in _seat([slot for slot, _ in starters], healthy).items():
+        starters[seat_index][1] = healthy[player_index]
     started = {
         player.player_id for slot, player in starters if player is not None
     }
@@ -173,30 +158,45 @@ def fill_roster(requirements: RosterRequirements, players: Sequence[Player]) -> 
     )
 
 
-def _seat_flex(seats: Sequence[str], players: Sequence[Player]) -> dict[int, int]:
-    """Match leftover players to open flex seats, filling as many as possible.
+def _seat(seats: Sequence[str], players: Sequence[Player]) -> dict[int, int]:
+    """Match players to starting seats, filling as many as possible: seat index -> player index.
 
-    First-fit is wrong when two flex types accept equal-sized but non-overlapping sets:
-    with WRRB_FLEX (RB/WR) and REC_FLEX (WR/TE) open, seating a WR first-fit into WRRB_FLEX
-    strands a later RB on the bench and invents a phantom open starter. This is the standard
-    augmenting-path matching, which is exact and trivially fast at roster sizes.
+    First-fit is wrong wherever a player fits two seats. With WRRB_FLEX (RB/WR) and REC_FLEX
+    (WR/TE) open, a WR put into WRRB_FLEX strands a later RB on the bench; with RB and WR
+    open, an RB/WR put into RB strands a later RB just the same. Either way it invents an
+    open starter to draft for. This is the standard augmenting-path matching, which is exact
+    and trivially fast at roster sizes.
+
+    Concrete seats are filled first, and whoever is left over goes on to the flexes. A
+    player takes a free seat before anyone is asked to move, so an earlier pick keeps his
+    own slot, and a seat once filled stays filled.
     """
     seat_to_player: dict[int, int] = {}
 
-    def assign(player_index: int, tried: set[int]) -> bool:
-        for seat_index, seat in enumerate(seats):
+    def choices(player: Player) -> list[int]:
+        fits = [i for i, seat in enumerate(seats)
+                if eligible_positions(seat).intersection((player.position, *player.fantasy_positions))]
+        return sorted(fits, key=lambda i: (seats[i] != player.position, i))
+
+    wanted = [choices(player) for player in players]
+
+    def assign(player_index: int, tried: set[int], usable: set[int]) -> bool:
+        open_to_him = [i for i in wanted[player_index] if i in usable and i not in tried]
+        for seat_index in sorted(open_to_him, key=lambda i: i in seat_to_player):
             if seat_index in tried:
-                continue
-            if not FLEX_ELIGIBILITY[seat].intersection(players[player_index].fantasy_positions):
-                continue
+                continue  # reached while moving somebody else
             tried.add(seat_index)
-            if seat_index not in seat_to_player or assign(seat_to_player[seat_index], tried):
+            if seat_index not in seat_to_player or assign(seat_to_player[seat_index], tried, usable):
                 seat_to_player[seat_index] = player_index
                 return True
         return False
 
-    for index in range(len(players)):
-        assign(index, set())
+    everything = set(range(len(seats)))
+    concrete = {i for i in everything if seats[i] not in FLEX_ELIGIBILITY}
+    for usable in (concrete, everything):
+        for index in range(len(players)):
+            if index not in seat_to_player.values():
+                assign(index, set(), usable)
     return seat_to_player
 
 

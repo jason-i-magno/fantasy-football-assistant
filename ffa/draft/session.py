@@ -300,14 +300,35 @@ def _snapshot_from_json(entry: Mapping[str, Any]) -> Snapshot:
     )
 
 
+def _recorded_lines(path: Path, text: str) -> list[Any]:
+    """The JSON on each line. A last line cut short is dropped: that is `watch` being stopped
+    in the middle of writing it, and everything before it is still good."""
+    raw = [line for line in text.splitlines() if line.strip()]
+    lines = []
+    for number, line in enumerate(raw, start=1):
+        try:
+            lines.append(json.loads(line))
+        except ValueError as exc:
+            if number == len(raw) and lines:
+                log.warning("Ignoring the last line of %s, which was cut short.", path)
+                break
+            raise SessionError(f"{path} is not a draft recording: line {number} is not JSON.") from exc
+    if not all(isinstance(line, dict) for line in lines):
+        raise SessionError(f"{path} is not a draft recording.")
+    return lines
+
+
 def load_recording(path: Path | str) -> Recording:
     """Read a recording written by `watch --record` (JSON Lines) or a single-object fixture."""
     path = Path(path)
-    text = path.read_text()
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SessionError(f"Could not read the recording {path}: {exc}") from exc
     try:
         payload = json.loads(text)
     except ValueError:
-        lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+        lines = _recorded_lines(path, text)
         if not lines:
             raise SessionError(f"{path} is empty.") from None
         header, entries = lines[0], lines[1:]
