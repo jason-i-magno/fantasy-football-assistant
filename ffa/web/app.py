@@ -6,16 +6,21 @@ in both directions: the Sleeper API cannot be written to, and this app has no ro
 changes anything, so the worst a stranger on your network can do is read your league.
 
 `ffa serve --token` turns on a shared secret for the few people who don't trust their LAN;
-the browser picks it up from `?token=` once and sends it as a header afterwards.
+the browser picks it up from `?token=` once and sends it as a header afterwards. The page's
+own script and stylesheet are requested by the browser itself, which sends no header, so a
+page opened with the token also sets it as a cookie.
 """
 
+import hmac
 import json
 import logging
 import mimetypes
+import re
 import socket
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from socketserver import ThreadingMixIn
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote, unquote
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from .. import __version__, espn
@@ -40,6 +45,9 @@ DEFAULT_PORT = 8765
 WAIVERS_SHOWN = 25
 WAIVERS_MAX = 200
 TOKEN_HEADER = "HTTP_X_FFA_TOKEN"
+TOKEN_COOKIE = "ffa_token"
+TOKEN_COOKIE_SECONDS = 365 * 24 * 3600  # a season: the phone's bookmark carries no token
+_TOKEN_IN_URL = re.compile(r"([?&]token=)[^&\s\"]*")
 # Every response is per-request state, and the UI is edited while the server runs.
 NO_STORE = ("Cache-Control", "no-store")
 # These are expected, explainable failures: Sleeper down, ESPN down, no draft yet, a league
@@ -69,6 +77,8 @@ def create_app(state: AppState):
             return _error(start_response, "405 Method Not Allowed", f"{method} is not supported; ffa only reads.")
         if not _authorized(state, environ, query):
             return _error(start_response, "401 Unauthorized", "This server needs a token: add ?token=… to the URL.")
+        if state.token is not None and _matches(state, _one(query, "token")):
+            start_response = _with_cookie(start_response, state.token)
         try:
             route = ROUTES.get(path)
             body = route(state, query, start_response) if route else _static(state, path, start_response)
@@ -180,7 +190,32 @@ def _limit(query: dict) -> int:
 def _authorized(state: AppState, environ, query) -> bool:
     if state.token is None:
         return True
-    return environ.get(TOKEN_HEADER) == state.token or _one(query, "token") == state.token
+    return any(_matches(state, given) for given in (
+        environ.get(TOKEN_HEADER), _one(query, "token"), _cookie(environ)))
+
+
+def _matches(state: AppState, given: str | None) -> bool:
+    """Compared in constant time, and as bytes because `compare_digest` refuses non-ASCII text."""
+    return given is not None and hmac.compare_digest(given.encode(), state.token.encode())
+
+
+def _cookie(environ) -> str | None:
+    try:
+        morsel = SimpleCookie(environ.get("HTTP_COOKIE", "")).get(TOKEN_COOKIE)
+    except CookieError:
+        return None
+    return unquote(morsel.value) if morsel is not None else None
+
+
+def _with_cookie(start_response, token: str):
+    """Set the token as a cookie on this response, out of reach of scripts and other sites."""
+    cookie = (f"{TOKEN_COOKIE}={quote(token, safe='')}; Path=/; Max-Age={TOKEN_COOKIE_SECONDS}; "
+              "HttpOnly; SameSite=Lax")
+
+    def start(status, headers, exc_info=None):
+        return start_response(status, [*headers, ("Set-Cookie", cookie)], exc_info)
+
+    return start
 
 
 def _json(start_response, body: dict, status: str = "200 OK"):
@@ -232,7 +267,8 @@ class _QuietHandler(WSGIRequestHandler):
     """Access logs go to the log file, not into the terminal you're watching."""
 
     def log_message(self, format, *args):  # noqa: A002 - signature set by the stdlib
-        log.info("%s %s", self.address_string(), format % args)
+        line = _TOKEN_IN_URL.sub(r"\1…", format % args)  # the log is not a place for a secret
+        log.info("%s %s", self.address_string(), line)
 
 
 def local_ip() -> str | None:

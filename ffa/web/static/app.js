@@ -452,12 +452,16 @@ $("#copy-context").addEventListener("click", async (event) => {
 
 // -- waivers --------------------------------------------------------------------------
 
-const waivers = { data: null, limit: 25, positions: new Set(), query: "", timer: null, debounce: null };
+const waivers = { data: null, seq: 0, limit: 25, positions: new Set(), query: "", timer: null, debounce: null };
 
 async function loadWaivers() {
   window.clearTimeout(waivers.timer);
+  const seq = ++waivers.seq;  // an answer to an older question is dropped, not drawn
   const card = $("#waivers-card");
-  if (!waivers.data) card.replaceChildren(el("div", "skeleton", "Loading waivers…"));
+  if (!waivers.data) {
+    card.replaceChildren(el("div", "skeleton", "Loading waivers…"));
+    show($("#waivers-header-card"), false);
+  }
   try {
     const data = await api("/api/waivers", {
       league: leagues.chosen,
@@ -465,13 +469,16 @@ async function loadWaivers() {
       pos: [...waivers.positions],
       limit: waivers.limit,
     });
+    if (seq !== waivers.seq) return;
     waivers.data = data;
     banner($("#waivers-banner"), null);
     renderWaivers(data);
   } catch (error) {
+    if (seq !== waivers.seq) return;
     banner($("#waivers-banner"), error.message, "error");
     if (!waivers.data) card.replaceChildren(el("div", "skeleton", "No waiver report."));
   }
+  window.clearTimeout(waivers.timer);
   if (state.tab === "waivers" && !document.hidden) {
     waivers.timer = window.setTimeout(loadWaivers, 60000);  // matches the server's report TTL
   }
@@ -584,11 +591,11 @@ async function loadLeagues() {
     const data = await api("/api/leagues");
     leagues.list = data.leagues || [];
   } catch (error) {
-    leagues.list = [];
+    return;  // not being told the list is not being told the choice is gone
   }
   const known = leagues.list.some((l) => l.league_id === leagues.chosen);
-  if (leagues.chosen && !known) leagues.chosen = "";  // a league that is no longer configured
-  renderLeagues();
+  if (leagues.chosen && !known) chooseLeague("");  // a league that is no longer configured
+  else renderLeagues();
 }
 
 function renderLeagues() {
@@ -614,6 +621,7 @@ function chooseLeague(leagueId) {
   lineup.data = null;
   waivers.data = null;
   state.team = null;  // roster ids are per league; keeping one across a switch picks a stranger
+  store("ffa-team", "");  // and so would reading it back on the next visit
   renderLeagues();
   if (state.tab === "lineup" || state.tab === "league") loadLineup();
   else if (state.tab === "waivers") loadWaivers();
@@ -626,24 +634,52 @@ $("#league-chips").addEventListener("click", (event) => {
 
 // -- lineup ---------------------------------------------------------------------------
 
-const lineup = { data: null, error: null, fetchedAt: 0, timer: null };
+const lineup = { data: null, error: null, fetchedAt: 0, seq: 0, loading: false };
+// How old the advice may get before it is fetched again. The server holds a build for ten
+// minutes, so asking sooner would only return the same one.
+const LINEUP_MAX_AGE_MS = 10 * 60 * 1000;
+const LINEUP_RETRY_MS = 60 * 1000;  // after a failure
+
+function lineupIsStale() {
+  return !lineup.data || Date.now() - lineup.fetchedAt >= LINEUP_MAX_AGE_MS;
+}
+
+// With nothing loaded, nothing may still be on screen: the cards below the summary would
+// otherwise go on showing the league that was just switched away from.
+function clearLineup() {
+  $("#lineup-summary-card").replaceChildren(el("div", "skeleton", "Working out your week…"));
+  $("#league-team-card").replaceChildren(el("div", "skeleton", "Reading the league…"));
+  ["#lineup-moves-card", "#lineup-card", "#lineup-bench-card", "#lineup-adds-card",
+   "#lineup-watch-card", "#playoff-card", "#team-chips", "#league-bench-card"]
+    .forEach((id) => show($(id), false));
+}
 
 async function loadLineup() {
-  const summary = $("#lineup-summary-card");
-  if (!lineup.data) summary.replaceChildren(el("div", "skeleton", "Working out your week…"));
+  const seq = ++lineup.seq;  // a league switched away from must not draw over the new one
+  lineup.loading = true;
+  if (!lineup.data) clearLineup();
   try {
     const data = await api("/api/lineup", { league: leagues.chosen });
+    if (seq !== lineup.seq) return;
     lineup.data = data;
     lineup.error = null;
     lineup.fetchedAt = Date.now();
     banner($("#lineup-banner"), null);
+    banner($("#league-banner"), null);
     renderLineup(data);
     renderLeague(data);
   } catch (error) {
+    if (seq !== lineup.seq) return;
     lineup.error = error.message;
+    lineup.fetchedAt = Date.now() - LINEUP_MAX_AGE_MS + LINEUP_RETRY_MS;
     banner($("#lineup-banner"), error.message, "error");
-    if (!lineup.data) summary.replaceChildren(el("div", "skeleton", "No lineup advice yet."));
+    banner($("#league-banner"), error.message, "error");
+    if (!lineup.data) {
+      $("#lineup-summary-card").replaceChildren(el("div", "skeleton", "No lineup advice yet."));
+      $("#league-team-card").replaceChildren(el("div", "skeleton", "No rosters to show yet."));
+    }
   }
+  lineup.loading = false;
   tickStatus();
 }
 
@@ -742,7 +778,7 @@ function renderLineup(data) {
   if (spans.length) {
     summary.append(el("div", "wline dim",
       `${spans.join(", ")} — both projected game by game and re-scored here, not ` +
-      `Sleeper's preseason season row. That row is still the floor under a drop.`));
+      `Sleeper's preseason season row.`));
   }
   (data.notes || []).forEach((note) => summary.append(el("div", "wline dim", note)));
 
@@ -843,6 +879,8 @@ function renderPlayoffs(data) {
   if (!race.teams.length) {
     rows.append(el("div", "wline warn-text", (race.notes || []).join("; ")));
     $("#playoff-foot").textContent = "";
+    show($("#playoff-watch-block"), false);
+    show($("#playoff-odds-block"), false);
     return;
   }
   // A header row, because two bare numbers in a row need saying which is which before
@@ -1051,6 +1089,8 @@ function tickStatus() {
     const text = data.settled
       ? `week ${data.week} · lineup is optimal`
       : `week ${data.week} · +${data.gain.toFixed(1)} available`;
+    // Old advice that could not be replaced must not look current.
+    if (lineup.error) return setStatus("down", `${text} · as of ${fmtTime(data.now)}`);
     return setStatus(data.settled ? "live" : "stale", text);
   }
   if (!waivers.data) return setStatus("", "loading…");
@@ -1069,8 +1109,10 @@ function selectTab(name) {
   renderLeagues();
   if (name === "draft") pollDraft();
   else if (name === "waivers") loadWaivers();
-  else if (!lineup.data) loadLineup();          // one build serves the lineup and the league
-  else if (name === "league") renderLeague(lineup.data);
+  else {
+    if (name === "league" && lineup.data) renderLeague(lineup.data);
+    if (lineupIsStale()) loadLineup();          // one build serves the lineup and the league
+  }
   tickStatus();
 }
 
@@ -1091,6 +1133,9 @@ document.addEventListener("visibilitychange", () => {
 window.setInterval(() => {
   renderClock();
   tickStatus();
+  // Left open on a Sunday the advice has to keep up: players lock and are ruled out.
+  if (!document.hidden && (state.tab === "lineup" || state.tab === "league")
+      && Date.now() - lineup.fetchedAt >= LINEUP_MAX_AGE_MS && !lineup.loading) loadLineup();
 }, 1000);
 
 // Lineup is the default: a draft happens on a handful of days a year, a lineup every week.

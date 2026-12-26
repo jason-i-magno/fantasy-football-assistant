@@ -29,7 +29,12 @@ from ffa.web import (
     create_app,
     urls,
 )
-from ffa.web.state import LINEUP_TTL_SECONDS, OPEN_RETRY_SECONDS, WAIVERS_TTL_SECONDS
+from ffa.web.state import (
+    LINEUP_TTL_SECONDS,
+    OPEN_RETRY_SECONDS,
+    SESSION_TTL_SECONDS,
+    WAIVERS_TTL_SECONDS,
+)
 
 # The waiver fakes live with the tests that drive them hardest; `tests/` is importable.
 from test_waivers import SAT_NIGHT, FakeSleeper, fake_kickoffs
@@ -402,7 +407,72 @@ def test_a_token_locks_the_whole_app(recording):
         assert client.get("/api/draft", headers={"X-FFA-Token": "s3cret"}).status_code == 200
         # The phone arrives with the token in the URL, then switches to the header.
         assert client.get("/", params={"token": "s3cret"}).status_code == 200
+        client.cookies.clear()  # the visit above signed this client in
         assert client.get("/", params={"token": "wrong"}).status_code == 401
+
+
+def test_a_page_opened_with_the_token_can_load_its_own_script(recording):
+    """The browser asks for /app.js itself, with neither the header nor the query string."""
+    state, _, _ = build_state(recording, token="s3cret; ü")
+    with httpx.Client(transport=httpx.WSGITransport(app=create_app(state)),
+                      base_url="http://ffa.test") as client:
+        assert client.get("/app.js").status_code == 401
+        page = client.get("/", params={"token": "s3cret; ü"})
+        assert "HttpOnly" in page.headers["set-cookie"]
+        for asset in re.findall(r'(?:src|href)="(/[^"]+)"', page.text):
+            assert client.get(asset).status_code == 200, asset
+        assert client.get("/").status_code == 200  # the bookmark, once the URL is cleaned
+    with httpx.Client(transport=httpx.WSGITransport(app=create_app(state)),
+                      base_url="http://ffa.test") as client:
+        wrong = client.get("/", params={"token": "nope"})
+        assert wrong.status_code == 401 and "set-cookie" not in wrong.headers
+
+
+def test_the_token_is_not_written_to_the_log(caplog):
+    from ffa.web.app import _QuietHandler
+
+    handler = _QuietHandler.__new__(_QuietHandler)
+    handler.client_address = ("10.0.0.2", 1)
+    with caplog.at_level("INFO", logger="ffa.web.app"):
+        handler.log_message('"%s" %s %s', "GET /?a=1&token=s3cret&b=2 HTTP/1.1", "200", "9")
+    assert "s3cret" not in caplog.text
+    assert "a=1&token=…&b=2 HTTP/1.1" in caplog.text
+
+
+def test_the_draft_session_is_resolved_again_but_never_mid_draft(recording):
+    """A server stays up for months; its draft id and player map must not."""
+    first = recording.session()
+    second = replace(first, draft_id="next-season")
+    opened, clock = [], Clock()
+    script = [first, RuntimeError("sleeper is down"), second]
+
+    def opener():
+        step = script[len(opened)]
+        opened.append(step)
+        if isinstance(step, Exception):
+            raise step
+        return step, CountingSource(recording.snapshots)
+
+    state, clock, _ = build_state(recording, opener=opener, clock=clock)
+    view = state.draft.frame().view
+    drafting = replace(view, state=replace(
+        view.state, settings=replace(view.state.settings, status="drafting")))
+    done = replace(view, state=replace(
+        view.state, settings=replace(view.state.settings, status="complete")))
+
+    state.draft._view = drafting
+    clock.advance(SESSION_TTL_SECONDS + 1)
+    state.draft.frame()
+    assert len(opened) == 1
+
+    state.draft._view = done
+    clock.advance(INTERVAL + 1)
+    assert state.draft.frame().view.session.draft_id == first.draft_id  # failed: keep the old
+    assert len(opened) == 2
+
+    state.draft._view = done
+    clock.advance(SESSION_TTL_SECONDS)
+    assert state.draft.frame().view.session.draft_id == "next-season"
 
 
 def test_the_poll_interval_never_goes_below_the_floor(recording):
